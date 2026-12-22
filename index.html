@@ -1,0 +1,912 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anillo de diamante — ASCII</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #050505; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { background: #050505; display: block; }
+  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+         color: #9a9a9a; font: 14px Consolas, "Courier New", monospace; pointer-events: none; }
+  #bar { position: fixed; left: 12px; top: 10px; display: flex; gap: 8px; align-items: center;
+         font: 12px Consolas, "Courier New", monospace; color: #8a8a8a; opacity: .9; transition: opacity .6s; }
+  #bar.hide { opacity: 0; }
+  #bar:hover { opacity: 1; }
+  #bar button { background: #151515; color: #bdbdbd; border: 1px solid #333; border-radius: 4px;
+                padding: 4px 9px; font: inherit; cursor: pointer; }
+  #bar button:hover { background: #222; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="msg">forjando anillo…</div>
+<div id="bar" class="hide">
+  <button id="bPause">pausa</button>
+  <button id="bRestart">reiniciar</button>
+  <button id="bRec">grabar .webm</button>
+  <span>espacio · R · G</span>
+</div>
+
+<script>
+"use strict";
+(() => {
+// ------------------------------------------------------------------ configuración
+const TAU = Math.PI * 2;
+const params = new URLSearchParams(location.search);
+const SCALE = Math.min(1.5, Math.max(0.4, parseFloat(params.get("scale")) || 0.75));  // ?scale=1 para más detalle
+const FIXED_T = params.has("t") ? parseFloat(params.get("t")) : null;                  // ?t=8 congela un instante
+const BASE_W = 1080, BASE_H = 1920;
+const W = 2 * Math.round(BASE_W * SCALE / 2), H = 2 * Math.round(BASE_H * SCALE / 2);
+const K = W / BASE_W;
+
+const FPS = 30, INTRO_SECONDS = 4.0, LOOP_SECONDS = 11.0;
+const BACKGROUND = [5, 5, 5];
+const SEED = 7;
+
+const ENTRY_DISTANCE = 8.5, ENTRY_FLIGHT = 0.52, ENTRY_DIP = 0.09;
+const RING_R = 2.20, BAND_W = 0.60, BAND_T = 0.26, BASE_TOP = RING_R + BAND_T / 2;
+const GS = 1.30, GEM_N = 12, GEM_Y = BASE_TOP + GS * 0.66 + 0.06, PRONGS = 6, GEM_FLASH = 1.1;
+const SPIN = 1.0;
+const CAMERA_TILT = 24.0, CAMERA_DISTANCE = 17.0, VIEW_WIDTH = 5.5, CENTER_HEIGHT = 0.45;
+
+const SUN_SHADOW = 0.30, SUN_DRIFT = 0.9, DUST_COUNT = 70, DUST_SIZE = 24, RAY_LIGHT = 0.30, GROW_GLOW = 0.95;
+const PETAL_COUNT = 190, FALLING_PETALS = 30, PETAL_SIZE = [0.17, 0.30];
+const VORTEX_TURNS = 1.6, VORTEX_ARMS = 3, VORTEX_FLIGHT = 0.52;
+const CHAR_SIZE = 9, LINE_HEIGHT = 0.95, CELL_FILL = 0.56, BRIGHTNESS = 1.55, OUTLINE = 0.52, OCCLUSION = 0.62, TRANSLUCENCY = 0.42;
+
+const PETAL_PINK = [214, 36, 72], PETAL_DEEP = [150, 10, 44], PETAL_PALE = [250, 126, 132], PETAL_BASE = [240, 168, 150];
+const GOLD_LIGHT = [250, 204, 100], GOLD_DARK = [128, 78, 22];
+const GEM_TINTS = [[232, 242, 255], [255, 236, 244], [222, 244, 255], [255, 250, 222], [228, 255, 240]];
+const SUN_COLOR = [255, 232, 198], SHADE_COLOR = [228, 184, 170], DUST_COLOR = [255, 206, 130];
+const RAY_COLOR = [255, 176, 104], GLOW_COLOR = [255, 214, 140];
+
+const USERNAME = "diamondart.dev";
+const HUD_SIZE = 25, HUD_MARGIN = 56, HUD_COLOR = "rgb(190,190,190)", HUD_DIM = "rgb(130,130,130)";
+const FONT = 'Consolas, "JetBrains Mono", "Courier New", "DejaVu Sans Mono", Menlo, monospace';
+
+const EMPTY_M = 0, GEM_M = 1, GOLD_M = 2, PAVE_M = 3, PETAL_M = 7;
+const TOKENS = [
+  [" ", " ", " "],
+  ["<>", "gem<>", "diamond<>"],
+  ["=-", "gold=", "band[]="],
+  ["*", "*o", "@*"],
+  [" ", " ", " "], [" ", " ", " "], [" ", " ", " "],
+  ["~", "petal", "petal"],
+];
+const SHINE = [0, 0.90, 0.70, 0.85, 0, 0, 0, 0.10];
+const AMBIENT = [0, 0.50, 0.58, 0.62, 0.5, 0.5, 0.5, 0.60];
+const VISIBILITY_VIEWS = 36, INTRO_VIEWS = 30;
+const KNOT = [0.0, 0.0, 0.0];
+const _kl = Math.hypot(-0.62, 0.55, 0.56);
+const KEY = [-0.62 / _kl, 0.55 / _kl, 0.56 / _kl];
+
+// ------------------------------------------------------------------ utilidades
+const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+function smoothstep(lo, hi, x) {
+  let v = (x - lo) / (hi - lo);
+  v = v < 0 ? 0 : v > 1 ? 1 : v;
+  return v * v * (3 - 2 * v);
+}
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const mul3 = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm3 = (v) => { const l = Math.max(Math.hypot(v[0], v[1], v[2]), 1e-9); return [v[0] / l, v[1] / l, v[2] / l]; };
+
+class Rng {
+  constructor(seed) { this.s = seed | 0; }
+  next() {
+    let t = this.s = (this.s + 0x6D2B79F5) | 0;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  uniform(a, b) { return a + (b - a) * this.next(); }
+  normal() { let u = 0; while (u === 0) u = this.next(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * this.next()); }
+  int(n) { return Math.floor(this.next() * n); }
+  choice(p) { const r = this.next(); let c = 0; for (let i = 0; i < p.length; i++) { c += p[i]; if (r < c) return i; } return p.length - 1; }
+  normal3() { return [this.normal(), this.normal(), this.normal()]; }
+}
+
+function flowerFrame(axis, spin) {
+  const ref = Math.abs(axis[1]) > 0.9 ? [0, 0, 1] : [0, 1, 0];
+  const side = norm3(cross3(ref, axis));
+  const other = cross3(side, axis);
+  const c = Math.cos(spin), s = Math.sin(spin);
+  return [add3(mul3(side, c), mul3(other, s)), axis, sub3(mul3(other, c), mul3(side, s))];
+}
+function bezier(p, n) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const t = i / (n - 1), u = 1 - t;
+    out.push([0, 1, 2].map((k) => u * u * u * p[0][k] + 3 * t * u * u * p[1][k] + 3 * t * t * u * p[2][k] + t * t * t * p[3][k]));
+  }
+  return out;
+}
+function resample(path, n) {
+  const m = path.length, out = [];
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * (m - 1), i0 = Math.min(m - 2, Math.floor(x)), f = x - i0;
+    out.push([0, 1, 2].map((k) => path[i0][k] + (path[i0 + 1][k] - path[i0][k]) * f));
+  }
+  return out;
+}
+function pathLength(path) {
+  let s = 0;
+  for (let i = 1; i < path.length; i++) s += Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1], path[i][2] - path[i - 1][2]);
+  return s;
+}
+function gradPath(c, i) {
+  const i0 = i > 0 ? i - 1 : i, i1 = i < c.length - 1 ? i + 1 : i;
+  return sub3(c[i1], c[i0]);
+}
+// normales de una malla (R filas × C columnas), como np.gradient + cross
+function sheetNormals(p, R, C) {
+  const out = new Float32Array(R * C * 3);
+  for (let i = 0; i < R; i++) {
+    const i0 = i > 0 ? i - 1 : i, i1 = i < R - 1 ? i + 1 : i;
+    for (let j = 0; j < C; j++) {
+      const j0 = j > 0 ? j - 1 : j, j1 = j < C - 1 ? j + 1 : j;
+      const a = (i1 * C + j) * 3, b = (i0 * C + j) * 3, c = (i * C + j1) * 3, d = (i * C + j0) * 3;
+      const ax = p[a] - p[b], ay = p[a + 1] - p[b + 1], az = p[a + 2] - p[b + 2];
+      const bx = p[c] - p[d], by = p[c + 1] - p[d + 1], bz = p[c + 2] - p[d + 2];
+      let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+      const l = Math.max(Math.hypot(nx, ny, nz), 1e-9);
+      const o = (i * C + j) * 3;
+      out[o] = nx / l; out[o + 1] = ny / l; out[o + 2] = nz / l;
+    }
+  }
+  return out;
+}
+function tube(path, radius, spacing) {
+  const n = Math.max(3, Math.floor(pathLength(path) / spacing));
+  const center = resample(path, n);
+  const prof = Array.isArray(radius) ? radius : [radius];
+  const r = new Float32Array(n);
+  let rmax = 0;
+  for (let i = 0; i < n; i++) {
+    if (prof.length === 1) r[i] = prof[0];
+    else {
+      const x = (i / (n - 1)) * (prof.length - 1), i0 = Math.min(prof.length - 2, Math.floor(x));
+      r[i] = prof[i0] + (prof[i0 + 1] - prof[i0]) * (x - i0);
+    }
+    rmax = Math.max(rmax, r[i]);
+  }
+  const m = Math.max(6, Math.floor(TAU * rmax / spacing));
+  const pos = new Float32Array(n * m * 3), nrm = new Float32Array(n * m * 3);
+  for (let i = 0; i < n; i++) {
+    const tg = norm3(gradPath(center, i));
+    const side = norm3(cross3(tg, [0.31, 0.22, 0.92]));
+    const up = cross3(side, tg);
+    for (let k = 0; k < m; k++) {
+      const a = TAU * k / m, c = Math.cos(a), s = Math.sin(a), o = (i * m + k) * 3;
+      for (let q = 0; q < 3; q++) {
+        const nv = side[q] * c + up[q] * s;
+        nrm[o + q] = nv;
+        pos[o + q] = center[i][q] + nv * r[i];
+      }
+    }
+  }
+  return { R: n, C: m, pos, nrm };
+}
+
+// ------------------------------------------------------------------ anillo
+const K_BAND = 0, K_PAVE = 1, K_SETTING = 2, K_GEM = 3;
+const KIND_TIMES = [[0.00, 0.52], [0.30, 0.66], [0.26, 0.70], [0.44, 0.90]];
+const KIND_PLANT = [0, 0, 1, 1];
+
+// normales de una malla periódica en ambas direcciones (toro)
+function wrapNormals(p, R, C) {
+  const out = new Float32Array(R * C * 3);
+  for (let i = 0; i < R; i++) {
+    const ip = (i + 1) % R, im = (i - 1 + R) % R;
+    for (let j = 0; j < C; j++) {
+      const jp = (j + 1) % C, jm = (j - 1 + C) % C;
+      const a = (ip * C + j) * 3, b = (im * C + j) * 3, c = (i * C + jp) * 3, d = (i * C + jm) * 3;
+      const ax = p[a] - p[b], ay = p[a + 1] - p[b + 1], az = p[a + 2] - p[b + 2];
+      const bx = p[c] - p[d], by = p[c + 1] - p[d + 1], bz = p[c + 2] - p[d + 2];
+      const nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+      const l = Math.max(Math.hypot(nx, ny, nz), 1e-9), o = (i * C + j) * 3;
+      out[o] = nx / l; out[o + 1] = ny / l; out[o + 2] = nz / l;
+    }
+  }
+  return out;
+}
+
+class Bouquet {
+  constructor(spacing) {
+    this.spacing = spacing;
+    this.rng = new Rng(SEED);
+    this.cap = 1 << 18; this.n = 0;
+    this.offset = new Float32Array(this.cap * 3); this.local = new Float32Array(this.cap * 3);
+    this.opening = new Float32Array(this.cap * 3); this.nrm = new Float32Array(this.cap * 3);
+    this.nrmOpen = new Float32Array(this.cap * 3); this.color = new Float32Array(this.cap * 3);
+    this.material = new Uint8Array(this.cap); this.item = new Uint16Array(this.cap);
+    this.arrive = new Float32Array(this.cap); this.aux = new Float32Array(this.cap);
+    this.kinds = []; this.delays = []; this.headings = [];
+    this.stones = 0; this.facets = 0;
+    this._band();
+    this._pave();
+    this._setting();
+    this._gem();
+    this._finish();
+  }
+  _grow() {
+    const nc = this.cap * 2;
+    const g = (a, mult, T) => { const b = new T(nc * mult); b.set(a); return b; };
+    for (const k of ["offset", "local", "opening", "nrm", "nrmOpen", "color"]) this[k] = g(this[k], 3, Float32Array);
+    this.material = g(this.material, 1, Uint8Array); this.item = g(this.item, 1, Uint16Array);
+    this.arrive = g(this.arrive, 1, Float32Array); this.aux = g(this.aux, 1, Float32Array);
+    this.cap = nc;
+  }
+  _finish() {
+    const n = this.n;
+    for (const k of ["offset", "local", "opening", "nrm", "nrmOpen", "color"]) this[k] = this[k].slice(0, n * 3);
+    for (const k of ["material", "item", "arrive", "aux"]) this[k] = this[k].slice(0, n);
+    this.count = n;
+    this.kind = Uint8Array.from(this.kinds);
+    this.delay = Float32Array.from(this.delays);
+    this.heading = new Float32Array(this.headings.length * 3);
+    this.headings.forEach((h, i) => this.heading.set(h, i * 3));
+    const ni = this.kinds.length;
+    this.phase = new Float32Array(ni);
+    for (let i = 0; i < ni; i++) this.phase[i] = this.rng.uniform(0, TAU);
+    this.st = { grow: new Float32Array(ni), entry: new Float32Array(ni * 3), shine: 0 };
+  }
+  _item(kind, delay, end) {
+    this.headings.push(norm3(end || [0, 1, 0]));
+    this.kinds.push(kind); this.delays.push(delay || 0);
+  }
+  // o: {n, offset, local, nrm, color, material, arrive, aux}
+  add(o) {
+    const n = o.n, item = this.kinds.length - 1;
+    const offA = Array.isArray(o.offset), locA = Array.isArray(o.local), colA = Array.isArray(o.color);
+    const arrA = o.arrive === undefined || typeof o.arrive === "number";
+    const auxA = o.aux === undefined || typeof o.aux === "number";
+    for (let i = 0; i < n; i++) {
+      if (this.n >= this.cap) this._grow();
+      const j = this.n++, a = j * 3, b = i * 3;
+      for (let k = 0; k < 3; k++) {
+        this.offset[a + k] = offA ? o.offset[k] : o.offset[b + k];
+        this.local[a + k] = locA ? o.local[k] : o.local[b + k];
+        this.opening[a + k] = 0;
+        this.nrm[a + k] = o.nrm[b + k]; this.nrmOpen[a + k] = o.nrm[b + k];
+        this.color[a + k] = colA ? o.color[k] : o.color[b + k];
+      }
+      this.material[j] = o.material; this.item[j] = item;
+      this.arrive[j] = arrA ? (o.arrive || 0) : o.arrive[i];
+      this.aux[j] = auxA ? (o.aux || 0) : o.aux[i];
+    }
+  }
+  // banda de oro: sección rectangular redondeada que nace desde abajo y se cierra arriba
+  _band() {
+    const sp = this.spacing, rO = RING_R + BAND_T / 2;
+    this._item(K_BAND, 0, [0, -1, 0]);
+    const nt = Math.floor(TAU * rO / sp), nf = Math.max(28, Math.floor(2 * (BAND_W + BAND_T) * 1.05 / sp)), N = nt * nf;
+    const p = new Float32Array(N * 3), col = new Float32Array(N * 3), arrive = new Float32Array(N);
+    for (let i = 0; i < nt; i++) {
+      const ang = TAU * i / nt, th = -Math.PI / 2 + ang, dist = Math.min(ang, TAU - ang) / Math.PI;
+      for (let j = 0; j < nf; j++) {
+        const ph = TAU * j / nf, cs = Math.cos(ph), sn = Math.sin(ph), idx = i * nf + j, o = idx * 3;
+        const a = (BAND_W / 2) * Math.sign(cs) * Math.pow(Math.abs(cs), 0.55);
+        const b = (BAND_T / 2) * Math.sign(sn) * Math.pow(Math.abs(sn), 0.55);
+        const r = RING_R + b;
+        p[o] = r * Math.cos(th); p[o + 1] = r * Math.sin(th); p[o + 2] = a;
+        const edge = smoothstep(0.78, 0.95, Math.abs(a) / (BAND_W / 2)), mil = edge * (0.5 + 0.5 * Math.sin(th * 95));
+        const tone = 0.62 + 0.16 * Math.sin(ph * 2 + 0.7) + 0.14 * mil - (sn < 0 ? 0.07 : 0);
+        const c = mix3(GOLD_DARK, GOLD_LIGHT, clamp(tone, 0, 1));
+        col[o] = c[0]; col[o + 1] = c[1]; col[o + 2] = c[2];
+        arrive[idx] = 0.95 * dist;
+      }
+    }
+    this.add({ n: N, offset: [0, 0, 0], local: p, nrm: wrapNormals(p, nt, nf), color: col, material: GOLD_M, arrive });
+  }
+  // pequeños diamantes engastados en el hombro de la banda
+  _pave() {
+    const sp = this.spacing, rO = RING_R + BAND_T / 2;
+    this._item(K_PAVE, 0, [0, -1, 0]);
+    const R = this.rng, step = 0.165;
+    for (let m = -10; m <= 10; m++) {
+      const off = m * step, ao = Math.abs(off);
+      if (ao < 0.60 || ao > 1.62) continue;
+      const th = Math.PI / 2 + off, rad = 0.088 * (1 - 0.28 * ao / 1.62);
+      const centre = [(rO + 0.008) * Math.cos(th), (rO + 0.008) * Math.sin(th), 0];
+      const nb = Math.max(30, Math.floor(0.05 / (sp * sp)));
+      const ball = new Float32Array(nb * 3), loc = new Float32Array(nb * 3);
+      for (let i = 0; i < nb; i++) { const b = norm3(R.normal3()); ball.set(b, i * 3); for (let q = 0; q < 3; q++) loc[i * 3 + q] = b[q] * rad; }
+      const ang = ((th + Math.PI / 2) % TAU + TAU) % TAU, dist = 0.95 * Math.min(ang, TAU - ang) / Math.PI;
+      const tint = GEM_TINTS[R.int(GEM_TINTS.length)];
+      this.add({ n: nb, offset: centre, local: loc, nrm: ball, color: mix3([236, 245, 255], tint, 0.4), material: PAVE_M, arrive: dist, aux: R.next() });
+      this.stones++;
+    }
+  }
+  _ellipsoid(center, radii) {
+    const sp = this.spacing, [rx, ry, rz] = radii;
+    const nu = Math.max(10, Math.floor(TAU * Math.max(rx, rz) / sp)), nv = Math.max(8, Math.floor(Math.PI * Math.max(rx, ry, rz) / sp)), N = nu * nv;
+    const p = new Float32Array(N * 3), nr = new Float32Array(N * 3), col = new Float32Array(N * 3);
+    for (let i = 0; i < nv; i++) {
+      const v = Math.PI * (i + 0.5) / nv;
+      for (let j = 0; j < nu; j++) {
+        const u = TAU * j / nu, o = (i * nu + j) * 3;
+        const x = rx * Math.sin(v) * Math.cos(u), y = ry * Math.cos(v), z = rz * Math.sin(v) * Math.sin(u);
+        p[o] = center[0] + x; p[o + 1] = center[1] + y; p[o + 2] = center[2] + z;
+        const n = norm3([x / (rx * rx), y / (ry * ry), z / (rz * rz)]);
+        nr[o] = n[0]; nr[o + 1] = n[1]; nr[o + 2] = n[2];
+        const c = mix3(GOLD_DARK, GOLD_LIGHT, 0.58 + 0.16 * Math.sin(3 * u + v));
+        col[o] = c[0]; col[o + 1] = c[1]; col[o + 2] = c[2];
+      }
+    }
+    this.add({ n: N, offset: p, local: [0, 0, 0], nrm: nr, color: col, material: GOLD_M });
+  }
+  // engaste: puente sobre la banda, galería bajo el diamante y seis garras
+  _setting() {
+    const sp = this.spacing, RG = 0.62 * GS;
+    this._item(K_SETTING, 0, [0, 1, 0]);
+    this._ellipsoid([0, BASE_TOP + 0.03, 0], [0.38, 0.16, 0.34]);
+    const ring = [];
+    for (let k = 0; k <= 56; k++) { const a = TAU * k / 56; ring.push([RG * Math.cos(a), GEM_Y - 0.14 * GS, RG * Math.sin(a)]); }
+    const rail = tube(ring, 0.042, sp);
+    this.add({ n: rail.R * rail.C, offset: rail.pos, local: [0, 0, 0], nrm: rail.nrm, color: mix3(GOLD_DARK, GOLD_LIGHT, 0.7), material: GOLD_M });
+    for (let j = 0; j < PRONGS; j++) {
+      const a = TAU * j / PRONGS, c = Math.cos(a), s = Math.sin(a);
+      this._item(K_SETTING, j / PRONGS, [c, 0.9, s]);
+      const path = bezier([[0.26 * c, BASE_TOP + 0.03, 0.24 * s], [0.55 * RG * c, GEM_Y - 0.62 * GS, 0.55 * RG * s],
+                           [1.06 * RG * c, GEM_Y - 0.28 * GS, 1.06 * RG * s], [0.90 * RG * c, GEM_Y + 0.13 * GS, 0.90 * RG * s]], 40);
+      const t = tube(path, [0.064, 0.050, 0.042, 0.026], sp);
+      this.add({ n: t.R * t.C, offset: t.pos, local: [0, 0, 0], nrm: t.nrm, color: mix3(GOLD_DARK, GOLD_LIGHT, 0.78), material: GOLD_M });
+    }
+  }
+  // diamante de talla brillante: mesa, estrellas, biseles, cinturón, pabellón y culata
+  _gem() {
+    const sp = this.spacing, R = this.rng, N = GEM_N, D = TAU / N;
+    this._item(K_GEM, 0, [0, 1, 0]);
+    const ring = (phase, r, y) => Array.from({ length: N }, (_, k) => [GS * r * Math.cos((k + phase) * D), GS * y, GS * r * Math.sin((k + phase) * D)]);
+    const T = ring(0, 0.34, 0.30), M = ring(0.5, 0.53, 0.17), G = ring(0, 0.62, 0.02), G2 = ring(0, 0.62, -0.02), P = ring(0.5, 0.38, -0.30);
+    const top = [0, GS * 0.30, 0], culet = [0, -GS * 0.66, 0];
+    const tris = [];
+    for (let k = 0; k < N; k++) {
+      const k1 = (k + 1) % N;
+      tris.push([top, T[k], T[k1], 0]);
+      tris.push([T[k], T[k1], M[k], 1]); tris.push([M[k], M[k1], T[k1], 1]);
+      tris.push([M[k], M[k1], G[k1], 2]); tris.push([G[k], G[k1], M[k], 2]);
+      tris.push([G[k], G[k1], G2[k1], 3]); tris.push([G[k], G2[k1], G2[k], 3]);
+      tris.push([G2[k], G2[k1], P[k], 4]); tris.push([P[k], P[k1], G2[k1], 4]);
+      tris.push([P[k], P[k1], culet, 5]);
+    }
+    const ZONE = [1.05, 0.95, 0.88, 0.72, 0.74, 0.82];
+    let fi = 0;
+    for (const [a, b, c, zone] of tris) {
+      fi++;
+      const e1 = sub3(b, a), e2 = sub3(c, a);
+      let nrm = norm3(cross3(e1, e2));
+      const cen = [(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3];
+      if (nrm[0] * cen[0] + nrm[1] * cen[1] + nrm[2] * cen[2] < 0) nrm = mul3(nrm, -1);
+      const maxE = Math.max(Math.hypot(...e1), Math.hypot(...e2), Math.hypot(...sub3(c, b)));
+      const m = Math.max(2, Math.ceil(maxE / sp * 1.3)), npts = (m + 1) * (m + 2) / 2;
+      const loc = new Float32Array(npts * 3), col = new Float32Array(npts * 3), nr = new Float32Array(npts * 3);
+      const tint = GEM_TINTS[R.int(GEM_TINTS.length)], zb = ZONE[zone] * R.uniform(0.85, 1.08) * (zone > 0 && fi % 2 === 0 ? 0.72 : 1.08), aux = R.next();
+      const base = mix3([232, 242, 255], tint, 0.22);
+      let q = 0;
+      for (let i = 0; i <= m; i++) for (let j = 0; j <= m - i; j++, q++) {
+        const u = i / m, v = j / m, w = 1 - u - v, o = q * 3;
+        for (let k = 0; k < 3; k++) { loc[o + k] = a[k] * w + b[k] * u + c[k] * v; nr[o + k] = nrm[k]; }
+        const f = zb * (0.74 + 0.26 * smoothstep(0, 0.12, Math.min(u, v, w)));
+        col[o] = base[0] * f; col[o + 1] = base[1] * f; col[o + 2] = base[2] * f;
+      }
+      this.add({ n: npts, offset: [0, GEM_Y, 0], local: loc, nrm: nr, color: col, material: GEM_M, aux });
+      this.facets++;
+    }
+  }
+  state(t, phase) {
+    const st = this.st, ni = this.kinds.length;
+    for (let i = 0; i < ni; i++) {
+      const kind = this.kind[i], plant = KIND_PLANT[kind] === 1, [b0, b1] = KIND_TIMES[kind], span = b1 - b0;
+      const length = (plant ? ENTRY_FLIGHT : 1.0) * span, begin = b0 + this.delay[i] * (span - length);
+      const grow = clamp((t - begin) / length, 0, 1);
+      const glide = plant ? Math.pow(1 - grow, 2.4) : 0;
+      const dip = plant ? ENTRY_DIP * Math.pow(Math.sin(Math.PI * clamp((grow - 0.62) / 0.38, 0, 1)), 2) : 0;
+      const ent = ENTRY_DISTANCE * glide - dip;
+      st.entry[i * 3] = this.heading[i * 3] * ent + 0.16 * glide * Math.sin(5.0 * grow + this.phase[i]);
+      st.entry[i * 3 + 1] = this.heading[i * 3 + 1] * ent;
+      st.entry[i * 3 + 2] = this.heading[i * 3 + 2] * ent;
+      st.grow[i] = plant ? (grow > 0 ? 1 : 0) : smoothstep(0, 1, grow);
+    }
+    st.shine = smoothstep(0.55, 0.95, t) * (0.85 + 0.15 * Math.sin(2 * phase));
+    return st;
+  }
+  // posiciones en espacio de cámara de los puntos `sel`; devuelve cuántos sobreviven
+  positions(t, phase, sel, M, out) {
+    const st = this.st = this.state(t, phase), intro = t < 1;
+    const { offset, local, item, arrive } = this;
+    const ids = out.ids, opened = out.opened, fresh = out.fresh, pos = out.pos;
+    let m = 0;
+    const flash = GEM_FLASH * Math.sin(Math.PI * clamp((t - 0.86) / 0.14, 0, 1));
+    for (let q = 0; q < sel.length; q++) {
+      const id = sel[q], it = item[id], part = st.grow[it];
+      if (intro && (!(part > 0) || arrive[id] > 1.25 * part)) continue;
+      const o = id * 3;
+      let x = KNOT[0] + offset[o] + local[o], y = KNOT[1] + offset[o + 1] + local[o + 1], z = KNOT[2] + offset[o + 2] + local[o + 2];
+      let fr = 0;
+      if (intro) {
+        const i3 = it * 3, kind = this.kind[it];
+        x += st.entry[i3]; y += st.entry[i3 + 1]; z += st.entry[i3 + 2];
+        if (kind === K_BAND || kind === K_PAVE) fr = GROW_GLOW * Math.exp(-(1.25 * part - arrive[id]) / 0.07) * smoothstep(1.0, 0.8, part);
+        else if (kind === K_GEM) fr = flash;
+      }
+      const p3 = m * 3;
+      pos[p3] = M[0] * x + M[1] * y + M[2] * z;
+      pos[p3 + 1] = M[3] * x + M[4] * y + M[5] * z;
+      pos[p3 + 2] = M[6] * x + M[7] * y + M[8] * z;
+      ids[m] = id; opened[m] = 0; fresh[m] = fr; m++;
+    }
+    return m;
+  }
+}
+
+// ------------------------------------------------------------------ pétalos sueltos
+class Petals {
+  constructor() {
+    const rng = new Rng(SEED + 3), n = PETAL_COUNT, RW = 13, CL = 10;
+    this.PTS = RW * CL;
+    const sh = new Float32Array(this.PTS * 3), cols = new Float32Array(this.PTS * 3);
+    for (let i = 0; i < RW; i++) {
+      const s = i / (RW - 1), width = 0.40 * Math.pow(Math.sin(Math.PI * (0.10 + 0.82 * s)), 0.7);
+      for (let j = 0; j < CL; j++) {
+        const u = -1 + 2 * j / (CL - 1), o = (i * CL + j) * 3;
+        sh[o] = width * u; sh[o + 1] = 0.16 * u * u + 0.22 * (s - 0.5) * (s - 0.5); sh[o + 2] = s - 0.5;
+        let c = mix3(PETAL_BASE, PETAL_PINK, smoothstep(0, 0.35, s));
+        c = mix3(c, PETAL_PALE, 0.7 * u * u);
+        cols[o] = c[0]; cols[o + 1] = c[1]; cols[o + 2] = c[2];
+      }
+    }
+    this.shape = sh; this.normal = sheetNormals(sh, RW, CL);
+    this.color = new Float32Array(n * this.PTS * 3);
+    this.size = new Float32Array(n); this.axis = new Float32Array(n * 3);
+    this.angle = new Float32Array(n); this.drift = new Float32Array(n); this.spin = new Float32Array(n);
+    this.launch = new Float32Array(n); this.around = new Float32Array(n); this.spread = new Float32Array(n);
+    this.start = new Float32Array(n); this.home = new Float32Array(n); this.depth = new Float32Array(n);
+    const perm = Array.from({ length: n }, (_, i) => i);
+    for (let i = n - 1; i > 0; i--) { const j = rng.int(i + 1); [perm[i], perm[j]] = [perm[j], perm[i]]; }
+    for (let p = 0; p < n; p++) {
+      const k = rng.uniform(0.82, 1.05);
+      for (let q = 0; q < this.PTS * 3; q++) this.color[p * this.PTS * 3 + q] = cols[q] * k;
+      this.size[p] = rng.uniform(PETAL_SIZE[0], PETAL_SIZE[1]);
+      this.axis.set(norm3(rng.normal3()), p * 3);
+      this.angle[p] = rng.uniform(0, TAU); this.drift[p] = rng.uniform(0, TAU);
+      this.spin[p] = 2 + rng.int(3);
+      this.launch[p] = perm[p] / (n - 1) * (1 - VORTEX_FLIGHT);
+      this.around[p] = TAU * (p % VORTEX_ARMS) / VORTEX_ARMS + rng.normal() * 0.16;
+      this.spread[p] = rng.uniform(0.92, 1.14);
+      this.start[p] = (p * 0.618) % 1.0;
+      this.home[p] = (p % 2 === 0 ? 1 : -1) * Math.pow(rng.uniform(0.2, 1.0), 0.6) * VIEW_WIDTH * 0.52;
+      this.depth[p] = p % 4 === 0 ? 2.7 : -3.2;
+    }
+    this.pos = new Float32Array(n * this.PTS * 3); this.nrm = new Float32Array(n * this.PTS * 3);
+    this.cid = new Int32Array(n * this.PTS);
+  }
+  points(t, phase) {
+    const count = t < 1 ? PETAL_COUNT : FALLING_PETALS, PTS = this.PTS;
+    const tilt = CAMERA_TILT * Math.PI / 180, cT = Math.cos(tilt), sT = Math.sin(tilt);
+    let n = 0;
+    for (let p = 0; p < count; p++) {
+      const fall = (((this.start[p] + phase / TAU) % 1) + 1) % 1;
+      let px = this.home[p] + 0.40 * Math.sin(phase + this.drift[p]) + 0.14 * Math.sin(3 * phase + this.drift[p]);
+      let py = 5.7 - 11.6 * fall, pz = this.depth[p];
+      let size = this.size[p] * smoothstep(0, 0.03, fall) * smoothstep(1, 0.97, fall);
+      let angle = this.angle[p] + this.spin[p] * phase;
+      if (t < 1) {
+        const pp = clamp((t - this.launch[p]) / VORTEX_FLIGHT, 0, 1);
+        const orbit = this.around[p] + TAU * VORTEX_TURNS * Math.pow(pp, 0.85);
+        const radius = this.spread[p] * (1.30 + 2.30 * Math.pow(pp, 0.75));
+        const height = -5.4 + 11.6 * Math.pow(pp, 1.15), toward = radius * Math.cos(orbit);
+        const sx = radius * Math.sin(orbit), sy = height * cT - toward * sT, sz = height * sT + toward * cT;
+        const falling = p < FALLING_PETALS, settle = falling ? smoothstep(0.50, 1.0, t) : 0;
+        px = sx + (px - sx) * settle; py = sy + (py - sy) * settle; pz = sz + (pz - sz) * settle;
+        size = size * settle + this.size[p] * smoothstep(0, 0.08, pp) * smoothstep(1.0, 0.94, pp) * (1 - settle);
+        if (falling) size *= smoothstep(0.15, 0.9, Math.abs(2 * settle - 1));
+        angle += 5.0 * pp;
+      }
+      size *= 1.0 - smoothstep(0.2, -0.5, px) * smoothstep(-4.0, -4.7, py);
+      if (size <= 0.01) continue;
+      const ax = this.axis[p * 3], ay = this.axis[p * 3 + 1], az = this.axis[p * 3 + 2];
+      const c = Math.cos(angle), s = Math.sin(angle), oc = 1 - c;
+      for (let k = 0; k < PTS; k++) {
+        const o = k * 3, vx = this.shape[o], vy = this.shape[o + 1], vz = this.shape[o + 2];
+        const d = ax * vx + ay * vy + az * vz;
+        const rx = c * vx + s * (ay * vz - az * vy) + oc * ax * d;
+        const ry = c * vy + s * (az * vx - ax * vz) + oc * ay * d;
+        const rz = c * vz + s * (ax * vy - ay * vx) + oc * az * d;
+        const nx = this.normal[o], ny = this.normal[o + 1], nz = this.normal[o + 2], nd = ax * nx + ay * ny + az * nz;
+        const q = n * 3;
+        this.pos[q] = rx * size + px; this.pos[q + 1] = ry * size + py; this.pos[q + 2] = rz * size + pz;
+        this.nrm[q] = c * nx + s * (ay * nz - az * ny) + oc * ax * nd;
+        this.nrm[q + 1] = c * ny + s * (az * nx - ax * nz) + oc * ay * nd;
+        this.nrm[q + 2] = c * nz + s * (ax * ny - ay * nx) + oc * az * nd;
+        this.cid[n] = p * PTS + k; n++;
+      }
+    }
+    return n;
+  }
+}
+
+// ------------------------------------------------------------------ escena (proyección a celdas + sombreado)
+class Scene {
+  constructor(width, height, cw, ch) {
+    this.cw = cw; this.ch = ch;
+    this.cols = Math.ceil(width / cw); this.rows = Math.ceil(height / ch);
+    this.cx = width / 2; this.cy = height / 2;
+    this.focal = width * CAMERA_DISTANCE / VIEW_WIDTH;
+    this.total = this.rows * this.cols;
+  }
+  async build(progress) {
+    this.bouquet = new Bouquet(0.97 * this.cw / this.focal * CAMERA_DISTANCE);
+    this.petals = new Petals();
+    const B = this.bouquet, fixed = B.count;
+    this.fixed = fixed;
+    const total = this.total;
+    this.near = new Float32Array(total); this.sr = new Float32Array(total); this.sg = new Float32Array(total);
+    this.sb = new Float32Array(total); this.cnt = new Float32Array(total); this.mat = new Uint8Array(total);
+    this.colorOut = new Float32Array(total * 3);
+    this.filled = new Float32Array(total); this.closest = new Float32Array(total); this.dep = new Float32Array(total);
+    this.tmp = new Float32Array(total); this.contactOut = new Float32Array(total);
+    // pasadas de visibilidad con todos los puntos
+    const big = { ids: new Int32Array(fixed), opened: new Float32Array(fixed), fresh: new Float32Array(fixed), pos: new Float32Array(fixed * 3) };
+    const all = new Int32Array(fixed); for (let i = 0; i < fixed; i++) all[i] = i;
+    const cellOf = new Int32Array(fixed), depthOf = new Float32Array(fixed);
+    const find = async (moments, slack, label) => {
+      const seen = new Uint8Array(fixed);
+      for (let v = 0; v < moments.length; v++) {
+        const [t, phase] = moments[v], M = this.view(phase);
+        const m = B.positions(t, phase, all, M, big);
+        this.near.fill(Infinity);
+        const { cols, rows, cw, ch, cx, cy, focal } = this;
+        for (let i = 0; i < m; i++) {
+          const d = CAMERA_DISTANCE - big.pos[i * 3 + 2], sc = focal / d;
+          const col = Math.floor((cx + sc * big.pos[i * 3]) / cw), row = Math.floor((cy - sc * (big.pos[i * 3 + 1] - CENTER_HEIGHT)) / ch);
+          depthOf[i] = d;
+          if (col >= 0 && col < cols && row >= 0 && row < rows) { const c = row * cols + col; cellOf[i] = c; if (d < this.near[c]) this.near[c] = d; }
+          else cellOf[i] = -1;
+        }
+        for (let i = 0; i < m; i++) { const c = cellOf[i]; if (c >= 0 && depthOf[i] <= this.near[c] + slack) seen[big.ids[i]] = 1; }
+        progress && progress(label, v + 1, moments.length);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      const out = []; for (let i = 0; i < fixed; i++) if (seen[i]) out.push(i);
+      return Int32Array.from(out);
+    };
+    const turns = Array.from({ length: VISIBILITY_VIEWS }, (_, i) => [1.0, TAU * i / VISIBILITY_VIEWS]);
+    this.visible = await find(turns, 0.12, "a");
+    const moments = Array.from({ length: INTRO_VIEWS }, (_, i) => { const t = 0.04 + (1.0 - 0.04) * i / (INTRO_VIEWS - 1); return [t, TAU * (t - 1.0) * INTRO_SECONDS / LOOP_SECONDS]; });
+    this.forming = await find(moments, 0.22, "b");
+    const maxSolid = Math.max(this.visible.length, this.forming.length), maxAll = maxSolid + PETAL_COUNT * this.petals.PTS;
+    this.out = { ids: new Int32Array(maxSolid), opened: new Float32Array(maxSolid), fresh: new Float32Array(maxSolid), pos: new Float32Array(maxAll * 3) };
+    this.cellIdx = new Int32Array(maxAll); this.depthArr = new Float32Array(maxAll);
+  }
+  view(phase) {
+    const yaw = SPIN * phase, tilt = CAMERA_TILT * Math.PI / 180;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cx = Math.cos(tilt), sx = Math.sin(tilt);
+    return [cy, 0, sy, sx * sy, cx, -sx * cy, -cx * sy, sx, cx * cy];
+  }
+  render(phase, t) {
+    const B = this.bouquet, M = this.view(phase), out = this.out;
+    const sel = t >= 1 ? this.visible : this.forming;
+    const m = B.positions(t, phase, sel, M, out);
+    const P = this.petals, np = P.points(t, phase);
+    const total = m + np, pos = out.pos;
+    pos.set(P.pos.subarray(0, np * 3), m * 3);
+    const { cols, rows, cw, ch, cx, cy, focal, near, cellIdx, depthArr } = this;
+    near.fill(Infinity);
+    for (let i = 0; i < total; i++) {
+      const d = CAMERA_DISTANCE - pos[i * 3 + 2], sc = focal / d;
+      const col = Math.floor((cx + sc * pos[i * 3]) / cw), row = Math.floor((cy - sc * (pos[i * 3 + 1] - CENTER_HEIGHT)) / ch);
+      depthArr[i] = d;
+      if (col >= 0 && col < cols && row >= 0 && row < rows) { const c = row * cols + col; cellIdx[i] = c; if (d < near[c]) near[c] = d; }
+      else cellIdx[i] = -1;
+    }
+    const { sr, sg, sb, cnt, mat } = this;
+    sr.fill(0); sg.fill(0); sb.fill(0); cnt.fill(0); mat.fill(0);
+    const bcolor = B.color, bnrm = B.nrm, bnrmo = B.nrmOpen, bmat = B.material;
+    const loosefresh = 0.14 * (1.0 - smoothstep(0.6, 1.0, t));
+    const sunDrift = SUN_DRIFT * Math.sin(phase);
+    for (let i = 0; i < total; i++) {
+      const c = cellIdx[i];
+      if (c < 0) continue;
+      const d = depthArr[i];
+      if (d > near[c] + 0.045) continue;
+      const x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
+      let nx, ny, nz, mt, br, bg, bb, fr, aux = 0;
+      if (i < m) {
+        const id = out.ids[i], o = id * 3, op = out.opened[i];
+        const ax = bnrm[o] + (bnrmo[o] - bnrm[o]) * op, ay = bnrm[o + 1] + (bnrmo[o + 1] - bnrm[o + 1]) * op, az = bnrm[o + 2] + (bnrmo[o + 2] - bnrm[o + 2]) * op;
+        nx = M[0] * ax + M[1] * ay + M[2] * az; ny = M[3] * ax + M[4] * ay + M[5] * az; nz = M[6] * ax + M[7] * ay + M[8] * az;
+        mt = bmat[id]; br = bcolor[o]; bg = bcolor[o + 1]; bb = bcolor[o + 2]; fr = out.fresh[i]; aux = B.aux[id];
+      } else {
+        const j = i - m, q = j * 3, ci = P.cid[j] * 3;
+        nx = P.nrm[q]; ny = P.nrm[q + 1]; nz = P.nrm[q + 2];
+        mt = PETAL_M; br = P.color[ci]; bg = P.color[ci + 1]; bb = P.color[ci + 2]; fr = loosefresh;
+      }
+      let nl = Math.hypot(nx, ny, nz); if (nl < 1e-9) nl = 1e-9; nx /= nl; ny /= nl; nz /= nl;
+      let vx = -x, vy = -y, vz = CAMERA_DISTANCE - z;
+      const vl = Math.max(Math.hypot(vx, vy, vz), 1e-9); vx /= vl; vy /= vl; vz /= vl;
+      if (nx * vx + ny * vy + nz * vz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+      const nk = nx * KEY[0] + ny * KEY[1] + nz * KEY[2];
+      const diffuse = Math.max((nk + 0.30) / 1.30, 0);
+      let hx = KEY[0] + vx, hy = KEY[1] + vy, hz = KEY[2] + vz;
+      const hl = Math.max(Math.hypot(hx, hy, hz), 1e-9);
+      const mirror = Math.max((nx * hx + ny * hy + nz * hz) / hl, 0);
+      const amb = AMBIENT[mt], shine = SHINE[mt];
+      const across = x * 0.80 + y * 0.60 - z * 0.25 + sunDrift;
+      const sun = smoothstep(-0.35, 0.35, Math.sin(across * 1.55 + 0.9) + 0.45);
+      const through = (mt === GEM_M || mt === PETAL_M) ? Math.max(-nk, 0) : 0;
+      const light = (amb + (1.12 - amb) * diffuse + TRANSLUCENCY * through) * (1.0 - SUN_SHADOW * (1.0 - sun));
+      const tr = (SHADE_COLOR[0] + (SUN_COLOR[0] - SHADE_COLOR[0]) * sun) / 255, tg = (SHADE_COLOR[1] + (SUN_COLOR[1] - SHADE_COLOR[1]) * sun) / 255, tb = (SHADE_COLOR[2] + (SUN_COLOR[2] - SHADE_COLOR[2]) * sun) / 255;
+      const stone = mt === GEM_M || mt === PAVE_M;
+      let fR = 1, fG = 1, fB = 1, flash = 0;
+      if (stone) {
+        const ph = aux * TAU;
+        fR = 0.93 + 0.12 * Math.sin(3 * nx + ph); fG = 0.93 + 0.12 * Math.sin(3 * ny + ph + 2.1); fB = 0.93 + 0.12 * Math.sin(3 * nz + ph + 4.2);
+        flash = 170 * Math.pow(Math.max(0, Math.sin(ph * 1.7 + 5 * phase)), 10);
+      }
+      const spec = 255 * shine * (stone ? Math.max(sun, 0.6) : sun) * Math.pow(mirror, stone ? 12 : 20);
+      sr[c] += br * light * tr * fR + spec + flash + GLOW_COLOR[0] * fr;
+      sg[c] += bg * light * tg * fG + spec + flash + GLOW_COLOR[1] * fr;
+      sb[c] += bb * light * tb * fB + spec + flash + GLOW_COLOR[2] * fr;
+      cnt[c] += 1;
+      if (d === near[c]) mat[c] = mt;
+    }
+    // oclusión y contorno por celda
+    const looseMask = this.tmp;
+    for (let k = 0; k < this.total; k++) looseMask[k] = mat[k] === PETAL_M ? 1 : 0;
+    const contact = this.contact(near, looseMask);
+    const fade = (0.55 + 0.45 * smoothstep(0, 0.7, t)) * BRIGHTNESS, col = this.colorOut;
+    for (let k = 0; k < this.total; k++) {
+      const n = Math.max(cnt[k], 1), f = contact[k] * fade / n;
+      let r = sr[k] * f, g = sg[k] * f, b = sb[k] * f;
+      const mx = Math.max(r, g, b);
+      if (mx > 255) { const s = 255 / mx; r *= s; g *= s; b *= s; }
+      col[k * 3] = r; col[k * 3 + 1] = g; col[k * 3 + 2] = b;
+    }
+    const gd = CAMERA_DISTANCE - (M[6] * 0 + M[7] * GEM_Y + M[8] * 0), gs = focal / gd;
+    this.gem = { x: cx + gs * (M[1] * GEM_Y), y: cy - gs * (M[4] * GEM_Y - CENTER_HEIGHT), s: gs * GS };
+    return { color: col, material: mat, bloom: B.st.shine };
+  }
+  boxBlur(src, dst, radius, axis) {
+    const { rows, cols } = this, span = 2 * radius + 1;
+    const lines = axis === 1 ? rows : cols, len = axis === 1 ? cols : rows, stride = axis === 1 ? 1 : cols, step = axis === 1 ? cols : 1;
+    for (let l = 0; l < lines; l++) {
+      const base = l * step;
+      let sum = 0;
+      for (let k = -radius; k <= radius; k++) sum += src[base + clamp(k, 0, len - 1) * stride];
+      for (let i = 0; i < len; i++) {
+        dst[base + i * stride] = sum / span;
+        sum += src[base + clamp(i + radius + 1, 0, len - 1) * stride] - src[base + clamp(i - radius, 0, len - 1) * stride];
+      }
+    }
+  }
+  contact(near, loose) {
+    const { rows, cols, total, filled, closest, dep, contactOut } = this;
+    for (let k = 0; k < total; k++) filled[k] = (isFinite(near[k]) && !loose[k]) ? near[k] : 99.0;
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const k = r * cols + c;
+      const up = r > 0 ? filled[k - cols] : 99, dn = r < rows - 1 ? filled[k + cols] : 99;
+      const lf = c > 0 ? filled[k - 1] : 99, rt = c < cols - 1 ? filled[k + 1] : 99;
+      closest[k] = Math.min(up, dn, lf, rt);
+      dep[k] = Math.min(filled[k], CAMERA_DISTANCE + 3.0);
+    }
+    const radius = Math.max(2, Math.round(0.16 / VIEW_WIDTH * cols));
+    const a = new Float32Array(total), b = new Float32Array(total);
+    this.boxBlur(dep, a, radius, 1);
+    this.boxBlur(a, b, Math.max(1, Math.round(radius * this.cw / this.ch)), 0);
+    for (let k = 0; k < total; k++) {
+      const soft = 1.0 - OCCLUSION * smoothstep(0.02, 0.85, dep[k] - b[k]);
+      contactOut[k] = loose[k] ? 1.0 : soft * (1.0 - OUTLINE * smoothstep(0.06, 0.35, filled[k] - closest[k]));
+    }
+    return contactOut;
+  }
+}
+
+// ------------------------------------------------------------------ dibujo
+class Painter {
+  constructor(canvas) {
+    this.canvas = canvas; this.ctx = canvas.getContext("2d");
+    canvas.width = W; canvas.height = H;
+    const size = Math.max(8, Math.round(CHAR_SIZE * K));
+    this.fontSize = size;
+    const mctx = document.createElement("canvas").getContext("2d");
+    mctx.font = `bold ${size}px ${FONT}`;
+    this.cw = Math.max(3, Math.round(mctx.measureText("0").width));
+    this.ch = Math.max(1, Math.round(size * LINE_HEIGHT));
+    this.scene = new Scene(W, H, this.cw, this.ch);
+    this.layer = document.createElement("canvas"); this.layer.width = W; this.layer.height = H;
+    this.lctx = this.layer.getContext("2d");
+    this.limg = this.lctx.createImageData(W, H);
+    this.l32 = new Uint32Array(this.limg.data.buffer);
+    this.small = document.createElement("canvas"); this.small.width = 108; this.small.height = 192;
+    this.sctx = this.small.getContext("2d"); this.simg = this.sctx.createImageData(108, 192);
+    this.hudFont = Math.max(11, Math.round(HUD_SIZE * K));
+    this._atlas(size);
+    const rng = new Rng(SEED + 1);
+    this.grain = new Float32Array(108 * 192); for (let i = 0; i < this.grain.length; i++) this.grain[i] = rng.next();
+    this.rayAngle = new Float32Array(108 * 192); this.rayFade = new Float32Array(108 * 192); this.rayHalo = new Float32Array(108 * 192);
+    for (let j = 0; j < 192; j++) for (let i = 0; i < 108; i++) {
+      const x = i / 107, y = j / 191 * (BASE_H / BASE_W), k = j * 108 + i;
+      this.rayAngle[k] = Math.atan2(y + 0.20, x + 0.25);
+      this.rayFade[k] = smoothstep(2.0, 0.25, Math.hypot(x + 0.25, y + 0.20));
+      this.rayHalo[k] = Math.exp(-((x - 0.5) ** 2 / 0.16 + (y - 0.72) ** 2 / 0.30));
+    }
+    this.dust = Array.from({ length: DUST_COUNT }, () => [rng.next(), rng.next(), rng.next(), rng.next(), 1 + rng.int(2)]);
+    this.dustFont = Math.max(8, Math.round(DUST_SIZE * K));
+  }
+  _atlas(size) {
+    const { cw, ch } = this;
+    const chars = Array.from(new Set(TOKENS.flat().join(""))).sort();
+    this.blank = chars.indexOf(" ");
+    const c = document.createElement("canvas"); c.width = cw; c.height = ch;
+    const x = c.getContext("2d", { willReadFrequently: true });
+    x.font = `bold ${size}px ${FONT}`; x.textBaseline = "middle"; x.textAlign = "left";
+    this.atlas = chars.map((chr) => {
+      x.fillStyle = "#000"; x.fillRect(0, 0, cw, ch);
+      x.fillStyle = "#fff"; x.fillText(chr, 0, Math.round(ch / 2) + 0.5);
+      const d = x.getImageData(0, 0, cw, ch).data, a = new Uint8Array(cw * ch);
+      for (let i = 0; i < a.length; i++) a[i] = Math.round(255 * (CELL_FILL + (1 - CELL_FILL) * (d[i * 4] / 255)));
+      return a;
+    });
+    this.tokens = TOKENS.flat().map((t) => Array.from(t).map((chr) => chars.indexOf(chr)));
+  }
+  draw(seconds) {
+    const phase = TAU * (seconds - INTRO_SECONDS) / LOOP_SECONDS;
+    const t = Math.min(INTRO_SECONDS > 0 ? seconds / INTRO_SECONDS : 1.0, 1.0);
+    const { color, material, bloom } = this.scene.render(phase, t);
+    const { rows, cols } = this.scene, { cw, ch } = this;
+    this._rays(phase, t);
+    const ctx = this.ctx;
+    ctx.globalCompositeOperation = "source-over"; ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(this.small, 0, 0, W, H);
+    // capa de letras: celda teñida × glifo
+    const l32 = this.l32; l32.fill(0xFF000000);
+    let letters = 0;
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const k = r * cols + c, cr = color[k * 3], cg = color[k * 3 + 1], cb = color[k * 3 + 2];
+      const light = cr * 0.30 + cg * 0.59 + cb * 0.11;
+      if (cr + cg + cb < 1) continue;
+      const token = material[k] * 3 + (light > 52 ? 1 : 0) + (light > 118 ? 1 : 0);
+      const tk = this.tokens[token];
+      let chr = tk[(c + 5 * r) % tk.length];
+      if (light < 6) chr = this.blank;
+      if (chr !== this.blank) letters++;
+      const g = this.atlas[chr], fr = cr / 255, fg = cg / 255, fb = cb / 255;
+      const x0 = c * cw, y0 = r * ch;
+      for (let py = 0; py < ch; py++) {
+        const y = y0 + py; if (y >= H) break;
+        let o = y * W + x0;
+        for (let px = 0; px < cw; px++, o++) {
+          if (x0 + px >= W) break;
+          const gv = g[py * cw + px];
+          l32[o] = 0xFF000000 | ((fb * gv) << 16) | ((fg * gv) << 8) | (fr * gv);
+        }
+      }
+    }
+    this.lctx.putImageData(this.limg, 0, 0);
+    ctx.globalCompositeOperation = "lighten";
+    ctx.drawImage(this.layer, 0, 0);
+    ctx.globalCompositeOperation = "source-over";
+    this._dust(phase, t, material, rows, cols);
+    this._glints(phase, t);
+    this._hud(bloom, letters);
+  }
+  _rays(phase, t) {
+    const d = this.simg.data, sp = Math.sin(phase), sp1 = Math.sin(phase + 1.0);
+    const gl = RAY_LIGHT * smoothstep(0.15, 0.95, t);
+    for (let k = 0; k < 108 * 192; k++) {
+      const a = this.rayAngle[k];
+      const shafts = 0.5 + 0.28 * Math.sin(a * 23 + 0.9 * sp) + 0.22 * Math.sin(a * 41 - 1.3 * sp1);
+      const bm = clamp(shafts, 0, 1);
+      const glow = gl * (0.75 * bm * bm * this.rayFade[k] + 0.55 * this.rayHalo[k]), gr = this.grain[k];
+      d[k * 4] = Math.max(glow * RAY_COLOR[0], BACKGROUND[0]) + gr;
+      d[k * 4 + 1] = Math.max(glow * RAY_COLOR[1], BACKGROUND[1]) + gr;
+      d[k * 4 + 2] = Math.max(glow * RAY_COLOR[2], BACKGROUND[2]) + gr;
+      d[k * 4 + 3] = 255;
+    }
+    this.sctx.putImageData(this.simg, 0, 0);
+  }
+  _dust(phase, t, material, rows, cols) {
+    const ctx = this.ctx, turn = phase / TAU;
+    ctx.font = `${this.dustFont}px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = `rgb(${DUST_COLOR.join(",")})`;
+    for (const [x, y, off, glow, speed] of this.dust) {
+      const at = (((y - speed * turn) % 1) + 1) % 1;
+      const px = (x + 0.02 * Math.sin(phase + TAU * off)) * W, py = at * H;
+      const row = Math.floor(py / this.ch), col = Math.floor(px / this.cw);
+      if (row < 0 || row >= rows || col < 0 || col >= cols || material[row * cols + col]) continue;
+      const shine = Math.pow(0.5 + 0.5 * Math.sin(3 * phase + TAU * glow), 2) * Math.sin(Math.PI * at);
+      ctx.globalAlpha = clamp(shine * smoothstep(0.3, 1.0, t), 0, 1);
+      ctx.fillText(".+*"[Math.floor(glow * 3)], px, py);
+    }
+    ctx.globalAlpha = 1;
+  }
+  _glints(phase, t) {
+    const g = this.scene.gem;
+    if (!g || t < 0.95) return;
+    const ctx = this.ctx;
+    ctx.font = `bold ${this.fontSize}px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillStyle = "rgb(255,246,226)";
+    [[-0.22, 0.18, 0.0], [0.30, 0.02, 2.1], [0.04, 0.34, 4.2], [-0.38, -0.15, 1.0]].forEach(([dx, dy, off], k) => {
+      const p = Math.pow(Math.max(0, Math.sin(phase * 2.2 + off * 1.3 + k)), 10);
+      if (p < 0.03) return;
+      const x = g.x + dx * g.s, y = g.y - dy * g.s, L = Math.round(2 + 5 * p);
+      ctx.globalAlpha = Math.min(1, p * 1.2); ctx.fillText("*", x, y);
+      for (let i = 1; i <= L; i++) {
+        ctx.globalAlpha = p * (1 - i / (L + 1));
+        ctx.fillText("-", x + i * this.cw, y); ctx.fillText("-", x - i * this.cw, y);
+        ctx.fillText("|", x, y + i * this.ch); ctx.fillText("|", x, y - i * this.ch);
+      }
+    });
+    ctx.globalAlpha = 1;
+  }
+  _hud(bloom, letters) {
+    const ctx = this.ctx, margin = Math.round(HUD_MARGIN * K), line = Math.round(this.hudFont * 1.45);
+    ctx.font = `${this.hudFont}px ${FONT}`; ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    const lines = [[USERNAME, HUD_COLOR], [`diamonds ${1 + this.scene.bouquet.stones}   shine ${String(Math.round(bloom * 100)).padStart(3, " ")}%`, HUD_DIM], [`letters ${letters.toLocaleString("en-US")}`, HUD_DIM]];
+    const top = H - margin - line * lines.length;
+    lines.forEach(([s, c], i) => { ctx.fillStyle = c; ctx.fillText(s, margin, top + (i + 1) * line - Math.round(line * 0.28)); });
+  }
+}
+
+// ------------------------------------------------------------------ arranque y controles
+const canvas = document.getElementById("c"), msg = document.getElementById("msg"), bar = document.getElementById("bar");
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  canvas.style.width = Math.floor(W * s) + "px"; canvas.style.height = Math.floor(H * s) + "px";
+}
+addEventListener("resize", fit); fit();
+
+let painter, seconds = 0, paused = false, last = 0;
+function recordLoop() {
+  if (!window.MediaRecorder) { alert("Tu navegador no soporta grabación de canvas."); return; }
+  const type = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find((m) => MediaRecorder.isTypeSupported(m));
+  const rec = new MediaRecorder(canvas.captureStream(FPS), { mimeType: type, videoBitsPerSecond: 12e6 });
+  const chunks = [];
+  rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+  rec.onstop = () => {
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob(chunks, { type: "video/webm" }));
+    a.download = "anillo.webm"; a.click(); document.getElementById("bRec").textContent = "grabar .webm";
+  };
+  seconds = 0; paused = false; rec.start();
+  document.getElementById("bRec").textContent = "grabando…";
+  setTimeout(() => rec.stop(), (INTRO_SECONDS + LOOP_SECONDS) * 1000 + 300);
+}
+function togglePause() { paused = !paused; document.getElementById("bPause").textContent = paused ? "seguir" : "pausa"; }
+function restart() { seconds = 0; }
+document.getElementById("bPause").onclick = togglePause;
+document.getElementById("bRestart").onclick = restart;
+document.getElementById("bRec").onclick = recordLoop;
+addEventListener("keydown", (e) => {
+  if (e.code === "Space") { e.preventDefault(); togglePause(); }
+  else if (e.key === "r" || e.key === "R") restart();
+  else if (e.key === "g" || e.key === "G") recordLoop();
+});
+let hideTimer;
+addEventListener("mousemove", () => { bar.classList.remove("hide"); clearTimeout(hideTimer); hideTimer = setTimeout(() => bar.classList.add("hide"), 2500); });
+
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.1); last = now;
+  if (!paused) seconds += dt;
+  painter.draw(seconds);
+  requestAnimationFrame(frame);
+}
+(async () => {
+  await new Promise((r) => setTimeout(r, 30));
+  painter = new Painter(canvas);
+  await painter.scene.build((label, i, n) => { msg.textContent = `forjando anillo… ${Math.round(100 * ((label === "a" ? 0 : 0.5) + 0.5 * i / n))}%`; });
+  msg.remove();
+  window.__rosas = { painter, draw: (s) => painter.draw(s), W, H };
+  if (FIXED_T !== null) { painter.draw(FIXED_T); document.title = "listo"; return; }
+  bar.classList.remove("hide"); hideTimer = setTimeout(() => bar.classList.add("hide"), 4000);
+  requestAnimationFrame((n) => { last = n; frame(n); });
+})();
+})();
+</script>
+</body>
+</html>
